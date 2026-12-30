@@ -11,7 +11,7 @@ use gix_ref::Category;
 use crate::{
     File, file,
     file::{Metadata, SectionId, includes, init},
-    parse::Event,
+    parse::{Event, Span},
 };
 
 impl File {
@@ -328,11 +328,21 @@ fn insert_into_section(
     let result = (|| {
         for (value_end, included) in insertions {
             let anchor = id;
-            if !included.section_order.is_empty()
+            if (!included.section_order.is_empty() || !included.has_unsectioned_keys())
                 && let Some(split_at) = split_after_directive(events.as_slice(), value_end - consumed_events)
             {
                 let section = config.sections.get_mut(&anchor).expect("include section is present");
                 section.body.0.extend(events.by_ref().take(split_at));
+                consumed_events += split_at;
+                if included.section_order.is_empty() {
+                    // Comments can stay in the body without manufacturing a continuation header.
+                    if matches!(events.as_slice().first(), Some(Event::Newline(_))) {
+                        section.body.0.extend(events.next());
+                        consumed_events += 1;
+                    }
+                    insert_comments(config, anchor, included)?;
+                    continue;
+                }
                 let continuation = file::SectionData {
                     header: section.header.clone(),
                     body: Default::default(),
@@ -343,7 +353,6 @@ fn insert_into_section(
                 if let Some(postmatter) = config.frontmatter_post_section.remove(&anchor) {
                     config.frontmatter_post_section.insert(id, postmatter);
                 }
-                consumed_events += split_at;
             }
             config
                 .append_or_insert(included, Some(anchor))
@@ -359,6 +368,21 @@ fn insert_into_section(
         .0
         .extend(events);
     result
+}
+
+fn insert_comments(config: &mut File, id: SectionId, included: File) -> Result {
+    let nl = config.detect_newline_style_smallvec();
+    let body = &mut config.sections.get_mut(&id).expect("include section is present").body.0;
+    if !matches!(body.last(), Some(Event::Newline(_))) {
+        body.push(Event::Newline(Span::append(&mut config.backing, &nl)?));
+    }
+    for event in included.frontmatter_events {
+        body.push(event.copy_to_backing_in(&included.backing, &mut config.backing)?);
+    }
+    if !matches!(body.last(), Some(Event::Newline(_))) {
+        body.push(Event::Newline(Span::append(&mut config.backing, &nl)?));
+    }
+    Ok(())
 }
 
 fn split_after_directive(events: &[Event], value_end: usize) -> Option<usize> {
@@ -520,22 +544,19 @@ fn gitdir_matches(
             .or_raise(|| message("Could not resolve the git directory to its real path"))?,
     )?);
 
-    let mut pattern_path = match check_interpolation_result(
-        err_on_interpolation_failure,
-        crate::Path::from(condition_path.to_owned()).interpolate(context),
-    )
-    .or_raise(|| message("Could not interpolate conditional include path"))?
-    {
-        Some(path) => gix_path::into_bstr(path)?.into_owned(),
-        // Git keeps the original condition pattern when interpolation fails.
-        None => condition_path.to_owned(),
-    };
+    let mut pattern_path =
+        match interpolate_path(condition_path.to_owned().into(), context, err_on_interpolation_failure)
+            .or_raise(|| message("Could not interpolate conditional include path"))?
+        {
+            Some(path) => gix_path::into_bstr(path)?.into_owned(),
+            // Git keeps the original condition pattern when interpolation fails.
+            None => condition_path.to_owned(),
+        };
     // NOTE: yes, only if we do path interpolation will the slashes be forced to unix separators on windows
     if pattern_path != condition_path {
         pattern_path = gix_path::to_unix_separators_on_windows(pattern_path).into_owned();
     }
 
-    let match_descendants = pattern_path.ends_with(b"/");
     let mut literal_prefix = BString::default();
     if let Some(relative_pattern_path) = pattern_path.strip_prefix(b"./") {
         if !err_on_missing_config_path && target_config_path.is_none() {
@@ -569,7 +590,8 @@ fn gitdir_matches(
         // A leading backslash anchors a pattern on Windows.
         pattern_path.insert_str(0, "**/");
     }
-    if match_descendants {
+    // Git checks the trailing slash after adding the implicit `**/` or expanding `./`.
+    if pattern_path.ends_with(b"/") || (pattern_path.is_empty() && !literal_prefix.is_empty()) {
         pattern_path.push_str("**");
     }
 
@@ -600,13 +622,18 @@ fn gitdir_matches(
     Ok(matches(absolute_git_dir.as_ref()).unwrap_or(false))
 }
 
-fn check_interpolation_result(disable: bool, res: Result<impl Into<PathBuf>>) -> Result<Option<PathBuf>> {
-    if disable {
-        return res.map(|path| Some(path.into()));
+fn interpolate_path(
+    path: crate::Path,
+    context: crate::path::interpolate::Context<'_>,
+    strict: bool,
+) -> Result<Option<PathBuf>> {
+    // Git treats an explicit empty path or pattern as relative, not as a failed interpolation.
+    if path.is_empty() {
+        return Ok(Some(PathBuf::new()));
     }
-    match res {
-        Ok(good) => Ok(Some(good.into())),
-        Err(err) if err.is_validation() => Err(err),
+    match path.interpolate(context) {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if strict || err.is_validation() => Err(err),
         Err(_) => Ok(None),
     }
 }
@@ -621,11 +648,10 @@ fn resolve_path(
         ..
     }: includes::Options<'_>,
 ) -> Result<Option<PathBuf>> {
-    let path = match check_interpolation_result(err_on_interpolation_failure, path.interpolate(context))
+    let Some(path) = interpolate_path(path, context, err_on_interpolation_failure)
         .or_raise(|| message("Could not interpolate include path"))?
-    {
-        Some(p) => p,
-        None => return Ok(None),
+    else {
+        return Ok(None);
     };
     let path: PathBuf = if !path.has_root() {
         if !err_on_missing_config_path && target_config_path.is_none() {

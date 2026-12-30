@@ -16,7 +16,10 @@ git config --file at-limit/0 --includes --get core.level >at-limit/expected
 printf '[include]\npath\n' >implicit
 printf '[include]\npath = directory\n' >directory-include
 mkdir directory
-for config in over-limit/0 implicit directory-include; do
+# An explicitly empty value resolves to the directory containing the file.
+printf '[include]\npath =\n' >directory/empty
+printf '[include]\npath = ""\n' >directory/quoted-empty
+for config in over-limit/0 implicit directory-include directory/empty directory/quoted-empty; do
   status=0
   git config --file "$config" --includes --list >/dev/null 2>/dev/null || status=$?
   printf '%s\n' "$status" >"$config.status"

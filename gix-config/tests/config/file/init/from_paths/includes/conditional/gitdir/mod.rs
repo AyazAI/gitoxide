@@ -8,6 +8,14 @@ use util::{Condition, GitEnv, assert_section_value};
 use crate::file::init::from_paths::escape_backslashes;
 
 #[test]
+fn empty_patterns_match_after_adding_the_implicit_prefix() -> TestResult {
+    for condition in ["gitdir:", "gitdir/i:"] {
+        assert_section_value(Condition::new(condition), GitEnv::repo_name("worktree")?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn relative_path_with_trailing_slash_matches_like_star_star() -> TestResult {
     assert_section_value(Condition::new("gitdir:worktree/"), GitEnv::repo_name("worktree")?).map_err(Into::into)
 }

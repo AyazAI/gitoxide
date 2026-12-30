@@ -119,9 +119,8 @@ fn multiple_paths_in_one_section() -> TestResult {
     assert!(
         serialized.contains_str("path=sub/nested # inline comment from the root\n")
             && serialized.contains_str("\n# standalone comment from the root\n")
-            && serialized.contains_str("\n# note\n")
-            && serialized.contains_str("\n# last\n[core]\nvalue=last\n"),
-        "inline and standalone comments retain their own lines across section splits"
+            && serialized.contains_str("path=note\n# note\npath=last\n# last\n[core]\nvalue=last\n"),
+        "each comment stays with the directive that introduced it: {serialized}"
     );
     assert_eq!(
         config
@@ -131,6 +130,28 @@ fn multiple_paths_in_one_section() -> TestResult {
             .count(),
         3,
         "comment-only includes do not split a section"
+    );
+    Ok(())
+}
+
+#[test]
+fn next_sources_frontmatter_follows_the_entire_include() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("first"), dir.join("second")]), follow_options())?
+        .expect("both sources exist");
+    assert_eq!(
+        config.to_string(),
+        "[include]
+path=child
+# child
+[include]
+path=note
+# note
+# second source
+[core]
+value=second
+",
+        "the next source's comment follows the child's postmatter on a separate line"
     );
     Ok(())
 }
@@ -158,7 +179,12 @@ fn only_existing_files_count_toward_the_depth_limit() -> TestResult {
 #[test]
 fn malformed_include_paths_are_errors() -> TestResult {
     let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
-    for name in ["implicit", "directory-include"] {
+    for name in [
+        "implicit",
+        "directory-include",
+        "directory/empty",
+        "directory/quoted-empty",
+    ] {
         let status = fs::read_to_string(dir.join(format!("{name}.status")))?;
         let result = File::from_paths_metadata(into_meta([dir.join(name)]), follow_options());
         assert_eq!(result.is_err(), status.trim_end() != "0", "Git and gix agree on {name}");
