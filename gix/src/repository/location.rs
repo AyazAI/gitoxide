@@ -1,6 +1,5 @@
 use crate::error::{ResultExt, bail, message};
 use gix_error::validation;
-use gix_path::realpath::MAX_SYMLINKS;
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -160,6 +159,14 @@ impl crate::Repository {
             .expect("BUG: cwd is always set after instantiation")
     }
 
+    /// Resolve paths for comparison with repository paths precomposed when opening.
+    pub(crate) fn realpath_options(&self) -> gix_path::realpath::Options<'static> {
+        gix_path::realpath::Options {
+            precompose_unicode: self.refs.precompose_unicode,
+            ..Default::default()
+        }
+    }
+
     /// Returns the main git repository if this is a repository on a linked work-tree, or the `git_dir` itself.
     ///
     /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
@@ -269,16 +276,15 @@ impl crate::Repository {
     pub fn normalize_path<'a>(&self, path: &'a (impl gix_utils::AsBStr + ?Sized)) -> Result<Cow<'a, BStr>> {
         let path = gix_path::from_bstr(Cow::Borrowed(path.as_bstr()))?;
         let path = if gix_path::is_absolute(path.as_ref()) {
-            let root = gix_path::realpath_opts(
-                self.workdir().unwrap_or_else(|| self.git_dir()),
-                self.current_dir(),
-                MAX_SYMLINKS,
-            )?;
+            let root = self
+                .realpath_options()
+                .resolve(self.workdir().unwrap_or_else(|| self.git_dir()), self.current_dir())?;
             let absolute = path.into_owned();
             let relative = if let Ok(relative) = absolute.strip_prefix(&root) {
                 relative.to_owned()
             } else {
-                gix_path::realpath_opts(&absolute, self.current_dir(), MAX_SYMLINKS)?
+                self.realpath_options()
+                    .resolve(&absolute, self.current_dir())?
                     .strip_prefix(&root)
                     .or_raise(|| {
                         gix_error::validation(format!(
@@ -322,12 +328,11 @@ impl crate::Repository {
     /// Here, CWD means the repository's captured [`current_dir()`](Self::current_dir).
     // TODO: tests, details - there is a lot about environment variables to change things around.
     pub fn prefix(&self) -> Result<Option<&Path>> {
-        let (root, current_dir) = match self.workdir().zip(self.options.current_dir.as_deref()) {
-            Some((work_dir, cwd)) => (work_dir, cwd),
-            None => return Ok(None),
+        let Some(root) = self.workdir() else {
+            return Ok(None);
         };
-
-        let root = gix_path::realpath_opts(root, current_dir, MAX_SYMLINKS)?;
+        let current_dir = self.current_dir();
+        let root = self.realpath_options().resolve(root, current_dir)?;
         Ok(current_dir.strip_prefix(&root).ok())
     }
 

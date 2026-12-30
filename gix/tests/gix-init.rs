@@ -1280,19 +1280,20 @@ fn repository_transitions_do_not_inherit_repository_environment_overrides() -> g
         index: &Path,
         context: &str,
     ) -> gix_testtools::Result {
+        let cwd = repo.current_dir();
         assert_eq!(
-            gix_path::realpath(repo.git_dir())?,
-            gix_path::realpath(git_dir)?,
+            gix_path::realpath(repo.git_dir(), cwd)?,
+            gix_path::realpath(git_dir, cwd)?,
             "{context}: git directory"
         );
         assert_eq!(
-            repo.workdir().map(gix_path::realpath).transpose()?,
-            Some(gix_path::realpath(worktree)?),
+            repo.workdir().map(|path| gix_path::realpath(path, cwd)).transpose()?,
+            Some(gix_path::realpath(worktree, cwd)?),
             "{context}: worktree"
         );
         assert_eq!(
-            gix_path::realpath(repo.index_path())?,
-            gix_path::realpath(index)?,
+            gix_path::realpath(repo.index_path(), cwd)?,
+            gix_path::realpath(index, cwd)?,
             "{context}: index"
         );
         Ok(())

@@ -527,22 +527,21 @@ fn gitdir_matches(
     }
     let git_dir = git_dir
         .ok_or_raise(|| not_found("The git directory must be provided to support `gitdir:` conditional includes"))?;
-    let cwd = if git_dir.is_relative() {
-        current_dir.filter(|cwd| cwd.is_absolute()).ok_or_raise(|| {
-            gix_error::validation("An absolute current directory must be provided for a relative git directory")
-        })?
-    } else {
-        Path::new("")
+    let cwd = match current_dir {
+        Some(cwd) if !cwd.is_absolute() => bail!(validation("The current directory must be absolute")),
+        Some(cwd) => cwd,
+        None if git_dir.is_absolute() => git_dir,
+        None => bail!(validation(
+            "An absolute current directory must be provided for a relative git directory"
+        )),
     };
-    let resolve = if allow_missing_git_dir_parents {
-        gix_path::realpath_opts
-    } else {
-        gix_path::realpath_strict
-    };
-    let expanded_git_dir = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(
-        resolve(git_dir, cwd, gix_path::realpath::MAX_SYMLINKS)
-            .or_raise(|| message("Could not resolve the git directory to its real path"))?,
-    )?);
+    let expanded_git_dir = gix_path::realpath::Options {
+        allow_missing_parents: allow_missing_git_dir_parents,
+        ..Default::default()
+    }
+    .resolve(git_dir, cwd)
+    .or_raise(|| message("Could not resolve the git directory to its real path"))?;
+    let expanded_git_dir = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(expanded_git_dir)?);
 
     let mut pattern_path =
         match interpolate_path(condition_path.to_owned().into(), context, err_on_interpolation_failure)
@@ -567,13 +566,19 @@ fn gitdir_matches(
                 "Include paths from environment variables must not be relative as no config file path exists as root",
             )
         })?;
+        let process_cwd = (target_config_path.is_relative() && current_dir.is_none())
+            .then(std::env::current_dir)
+            .transpose()
+            .or_error()?;
+        let cwd = process_cwd.as_deref().unwrap_or(cwd);
+        let resolve_config = || gix_path::realpath(target_config_path, cwd);
         let real_config_path = if cfg!(unix) {
-            match target_config_path.canonicalize() {
-                Err(err) if err.kind() == ErrorKind::NotFound => gix_path::realpath(target_config_path),
+            match cwd.join(target_config_path).canonicalize() {
+                Err(err) if err.kind() == ErrorKind::NotFound => resolve_config(),
                 path => path.or_error(),
             }
         } else {
-            gix_path::realpath(target_config_path)
+            resolve_config()
         }
         .or_raise(|| message("Could not resolve the including configuration file to its real path"))?;
         let parent_dir = real_config_path
@@ -643,6 +648,7 @@ fn resolve_path(
     target_config_path: Option<&Path>,
     includes::Options {
         interpolate: context,
+        conditional,
         err_on_interpolation_failure,
         err_on_missing_config_path,
         ..
@@ -657,13 +663,19 @@ fn resolve_path(
         if !err_on_missing_config_path && target_config_path.is_none() {
             return Ok(None);
         }
-        target_config_path
+        let parent = target_config_path
             .ok_or_raise(|| {
                 not_found("Include paths from environment variables must not be relative as no config file path exists as root")
             })?
             .parent()
-            .expect("path is a config file which naturally lives in a directory")
-            .join(path)
+            .expect("path is a config file which naturally lives in a directory");
+        if parent.is_relative()
+            && let Some(cwd) = conditional.current_dir
+        {
+            cwd.join(parent).join(path)
+        } else {
+            parent.join(path)
+        }
     } else {
         path
     };

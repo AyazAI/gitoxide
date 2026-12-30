@@ -262,8 +262,10 @@ fn relative_to_repository_sibling(path: &Path, git_dir: &Path) -> Option<PathBuf
         git_dir
     };
     relative_to_repository_sibling_inner(path, repository).or_else(|| {
-        let path = comparable_realpath(path)?;
-        let repository = comparable_realpath(repository)?;
+        let cwd = repository.is_relative().then(std::env::current_dir).transpose().ok()?;
+        let cwd = cwd.as_deref().unwrap_or(repository);
+        let path = comparable_realpath(path, cwd)?;
+        let repository = comparable_realpath(repository, cwd)?;
         relative_to_repository_sibling_inner(&path, &repository)
     })
 }
@@ -273,8 +275,8 @@ fn relative_to_repository_sibling_inner(path: &Path, repository: &Path) -> Optio
     relative_path(repository, path)
 }
 
-fn comparable_realpath(path: &Path) -> Option<PathBuf> {
-    let realpath = gix_path::realpath(path).ok()?;
+fn comparable_realpath(path: &Path, cwd: &Path) -> Option<PathBuf> {
+    let realpath = gix_path::realpath(path, cwd).ok()?;
     #[cfg(windows)]
     {
         // Make equivalent existing paths such as `D:\a\gitoxide\source` and

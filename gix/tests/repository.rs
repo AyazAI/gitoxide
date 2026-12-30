@@ -196,6 +196,15 @@ fn config_file_paths_follow_a_precomposed_opening_cwd() -> gix_testtools::TestRe
         original_cwd,
         "core.precomposeUnicode must normalize the captured CWD before it becomes the base for relative config paths"
     );
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&original_cwd, &alias)?;
+    let via_alias = gix::open_opts(&alias, gix::open::Options::isolated())?;
+    assert_eq!(
+        via_alias.prefix()?,
+        Some(std::path::Path::new("")),
+        "a decomposed symlink target matches the precomposed opening directory"
+    );
+    assert_eq!(via_alias, repo, "repository equality uses the same precomposed paths");
     let mut file = repo.config_file_mut(".git/config")?;
     file.set_raw_value("physical.precomposed", "written")?;
     file.commit()?;
@@ -265,7 +274,8 @@ fn relative_paths_use_the_cwd_captured_when_opening() -> gix_testtools::TestResu
 #[test]
 #[serial]
 fn paths_cannot_leave_the_repository() -> gix_testtools::TestResult {
-    let root = gix::path::realpath(gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?)?;
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let root = gix::path::realpath(fixture, &std::env::current_dir()?)?;
     let nested = root.join("some");
 
     let _cwd = gix_testtools::set_current_dir(&nested)?;
@@ -298,7 +308,8 @@ fn paths_cannot_leave_the_repository() -> gix_testtools::TestResult {
 #[test]
 #[serial]
 fn absolute_paths_outside_the_repository_are_rejected() -> gix_testtools::TestResult {
-    let root = gix::path::realpath(gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?)?;
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let root = gix::path::realpath(fixture, &std::env::current_dir()?)?;
     let repo = gix::discover_opts(&root, Default::default(), gix::open::Options::isolated())?;
     let outside = root.parent().expect("fixture has a parent").to_owned();
     let outside_as_bstr = gix::path::into_bstr(outside.clone())?;

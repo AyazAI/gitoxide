@@ -280,7 +280,7 @@ fn globbing_and_wildcards() -> TestResult {
 #[test]
 fn resolves_relative_gitdir_against_the_supplied_current_dir() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_include_case.sh")?;
-    let cwd = gix_path::realpath(fixture.join(".git"))?;
+    let cwd = gix_path::realpath(fixture.join(".git"), &fixture)?;
     let physical = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(&cwd)?);
     let include = escape_backslashes(fixture.join("included"));
     let mut options = super::options_with_git_dir(std::path::Path::new("../.git"));
@@ -305,6 +305,37 @@ fn resolves_relative_gitdir_against_the_supplied_current_dir() -> TestResult {
         [crate::file::bstring("found"), crate::file::bstring("found")],
         "both the physical path and the fallback spelling use the supplied working directory"
     );
+    Ok(())
+}
+
+#[test]
+fn dot_slash_resolves_relative_config_paths_against_the_supplied_current_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let cwd = gix_path::realpath(fixture.join("sub"), &fixture)?;
+    let _process_cwd = gix_testtools::set_current_dir(&fixture)?;
+    let git_dir = cwd.join(".git");
+    // `config` exists only in the process directory, `nested` only in the supplied directory.
+    for (config_path, git_dir) in [("config", git_dir.as_path()), ("nested", ".git".as_ref())] {
+        let mut options = super::options_with_git_dir(git_dir);
+        options.includes.conditional.current_dir = Some(&cwd);
+        let mut config = gix_config::File::from_bytes_no_includes(
+            br#"
+            [includeIf "gitdir:./.git"]
+                path = one
+            "#,
+            gix_config::file::Metadata::api().at(config_path),
+            options,
+        )?;
+        config.resolve_includes(options)?;
+        assert_eq!(
+            config.raw_value("core.value")?,
+            "one",
+            "both the pattern and the include path are relative to {config_path} in the supplied directory"
+        );
+    }
     Ok(())
 }
 

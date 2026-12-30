@@ -1034,8 +1034,9 @@ pub fn main() -> Result<()> {
                                     Some(Ok(repo)) => {
                                         let repository_index =
                                             repo.objects.store_ref().path().join("pack/multi-pack-index");
-                                        if gix::path::realpath(&multi_index_path)?
-                                            == gix::path::realpath(repository_index)?
+                                        let cwd = repo.current_dir();
+                                        if gix::path::realpath(&multi_index_path, cwd)?
+                                            == gix::path::realpath(repository_index, cwd)?
                                         {
                                             repo.refs.shared_repository_permissions
                                         } else {

@@ -1,5 +1,49 @@
+use std::path::Path;
+
+use gix_error::Result;
+
 /// The default symlink limit for the component walker in [`realpath()`][crate::realpath()].
 pub const MAX_SYMLINKS: u8 = 32;
+
+type SymlinkVisitor<'a> = dyn FnMut(&Path) -> Result<()> + 'a;
+
+/// How to resolve paths with [`realpath()`][crate::realpath()].
+pub struct Options<'a> {
+    /// Maximum number of symlinks to follow in the component walker. Defaults to [`MAX_SYMLINKS`].
+    /// A custom limit forces component-wise resolution even on Windows.
+    pub max_symlinks: u8,
+    /// Allow missing components anywhere, like Git's `strbuf_realpath_forgiving()` (the default).
+    /// If false, only the final component may be missing. A component followed by a separator,
+    /// `.` or `..` is not final when walking components.
+    pub allow_missing_parents: bool,
+    /// Visit each symlink before following it, stopping on error. This forces component-wise
+    /// resolution on every platform. The visitor sees the original spelling, before precomposition.
+    pub visit_symlink: Option<&'a mut SymlinkVisitor<'a>>,
+    /// Precompose Unicode in the resolved path for comparison with paths from repositories
+    /// using `core.precomposeUnicode`. Disabled by default.
+    pub precompose_unicode: bool,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options {
+            max_symlinks: MAX_SYMLINKS,
+            allow_missing_parents: true,
+            visit_symlink: None,
+            precompose_unicode: false,
+        }
+    }
+}
+
+impl Options<'_> {
+    /// Require all but the final component to exist, like Git's `strbuf_realpath()`.
+    pub fn strict() -> Self {
+        Options {
+            allow_missing_parents: false,
+            ..Default::default()
+        }
+    }
+}
 
 pub(crate) mod function {
     #[cfg(windows)]
@@ -18,77 +62,48 @@ pub(crate) mod function {
         path::{Prefix as PathPrefix, PrefixComponent},
     };
 
-    use crate::realpath::MAX_SYMLINKS;
+    use super::Options;
 
-    type SymlinkVisitor<'a> = dyn FnMut(&Path) -> Result<()> + 'a;
-
-    /// Make `path` absolute and resolve its symlinks.
-    /// Like Git's `strbuf_realpath_forgiving()`, allow missing components anywhere in the path,
-    /// but propagate lookup errors other than [`io::ErrorKind::NotFound`].
-    /// A `..` component at the filesystem root leaves the root unchanged.
-    /// Windows invalid-name errors for virtual drive paths are treated as missing components.
+    /// Make `path` absolute relative to `cwd` and resolve symlinks.
+    /// `cwd` must always be absolute. It is used as-is, so supply a canonical directory when
+    /// resolving relative paths. The process working directory is not used as a default.
     ///
-    /// If `path` is relative, the current working directory is used to make it absolute. On Windows, drive-relative
-    /// paths such as `C:repo` use the current directory on the specified drive.
+    /// By default, missing components are allowed, but other lookup errors are propagated.
+    /// `.` and `..` are handled lexically without requiring the preceding component to be a
+    /// directory. A `..` at the filesystem root leaves the root unchanged.
     ///
-    /// Path resolution does not read Git configuration or precompose Unicode. On macOS, the resolved path can
-    /// contain decomposed names, such as `e` followed by a combining acute accent instead of `é`.
-    /// If the repository enables `core.precomposeUnicode`, use `gix_utils::str::precompose_path` on the result
-    /// before comparing it with paths Git has precomposed.
-    // TODO: remove this invocation in favor of just `realpath` that also takes all opts, as repository has its own cwd attached
-    //       probably include unicode precompisition as well while at it, and consider unifying the spelling in case-insensitive cases
-    pub fn realpath(path: impl AsRef<Path>) -> Result<PathBuf> {
-        let path = path.as_ref();
-        let cwd = path
-            .is_relative()
-            .then(std::env::current_dir)
-            .unwrap_or_else(|| Ok(PathBuf::default()))
-            .or_error()?;
-        realpath_opts(path, &cwd, MAX_SYMLINKS)
+    /// On Windows, a drive-relative path like `C:repo` uses `cwd` if its drive matches;
+    /// otherwise Windows supplies that drive's current directory. A drive-less rooted path
+    /// like `\repo` uses the root of `cwd`. Virtual drives like `1:` and `ä:` are recognized
+    /// too, treating invalid-name errors for them as missing components.
+    ///
+    /// Windows tries native whole-path resolution first. It can cancel parent components
+    /// before following links, uses the operating system's link limit, and preserves the
+    /// verbatim namespace of the input or the base it uses.
+    ///
+    /// Use [`Options::resolve()`] for strict resolution, a custom symlink limit, a visitor or
+    /// Unicode precomposition.
+    pub fn realpath(path: impl AsRef<Path>, cwd: &Path) -> Result<PathBuf> {
+        Options::default().resolve(path, cwd)
     }
 
-    /// Like [`realpath()`], but with an explicit `cwd` and limit on the number of symlinks followed.
-    ///
-    /// `cwd` supplies the base for relative paths and should be absolute. On Windows, a drive-relative path uses
-    /// `cwd` if its drive matches; otherwise Windows supplies that drive's current directory which queries
-    /// the CWD from the operating system independently.
-    /// A drive-less rooted path such as `\repo` uses the root of `cwd` on Windows.
-    /// Virtual drive prefixes created with `subst`, such as `1:` or `ä:`, are recognized too.
-    ///
-    /// On Windows with [`MAX_SYMLINKS`], try native whole-path resolution first, as Git for Windows does.
-    /// The native lookup can cancel parent components before following links and uses the operating system's link
-    /// limit. The component walker uses `max_symlinks` when the native lookup fails or a custom limit is supplied.
-    /// Native resolution preserves the verbatim namespace of the input or the base it uses.
-    pub fn realpath_opts(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
-        resolve(path, cwd, max_symlinks, true, None)
+    impl Options<'_> {
+        /// Resolve `path` relative to the absolute `cwd` like [`realpath()`], using these options.
+        pub fn resolve(self, path: impl AsRef<Path>, cwd: &Path) -> Result<PathBuf> {
+            if !cwd.is_absolute() {
+                bail!(validation("The current directory must be absolute"));
+            }
+            let precompose_unicode = self.precompose_unicode;
+            let resolved = resolve_inner(path.as_ref(), cwd, self)?;
+            Ok(if precompose_unicode {
+                gix_utils::str::precompose_path(resolved.into()).into_owned()
+            } else {
+                resolved
+            })
+        }
     }
 
-    /// Like [`realpath_opts()`], calling `visit_symlink` on each symlink before following its target.
-    /// This uses the component walker on every platform so the visitor can see each link.
-    pub fn realpath_opts_visit_symlinks(
-        path: &Path,
-        cwd: &Path,
-        max_symlinks: u8,
-        mut visit_symlink: impl FnMut(&Path) -> Result<()>,
-    ) -> Result<PathBuf> {
-        resolve(path, cwd, max_symlinks, true, Some(&mut visit_symlink))
-    }
-
-    /// Like [`realpath_opts()`], but allow only the final component to be missing, as in Git's `strbuf_realpath()`.
-    /// When walking components, one followed by a separator, `.` or `..` is not final. As in Git, `.` and `..`
-    /// themselves are handled lexically and don't require the preceding component to be a directory.
-    /// For paths relative to a directory, `cwd` must be an existing, canonical directory.
-    pub fn realpath_strict(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
-        resolve(path, cwd, max_symlinks, false, None)
-    }
-
-    fn resolve(
-        path: &Path,
-        cwd: &Path,
-        max_symlinks: u8,
-        allow_missing_parents: bool,
-        mut visit_symlink: Option<&mut SymlinkVisitor<'_>>,
-    ) -> Result<PathBuf> {
+    fn resolve_inner(path: &Path, cwd: &Path, options: Options<'_>) -> Result<PathBuf> {
         fn has_trailing_separator_or_dot(path: &Path) -> bool {
             // Components drops trailing separators and non-leading `.` components.
             matches!(
@@ -120,9 +135,7 @@ pub(crate) mod function {
                         Cow::Owned(windows_drive_base(prefix, cwd).ok()?.join(components.as_path()))
                     }
                     Some(Prefix(_)) => Cow::Borrowed(path),
-                    _ if cwd.is_absolute()
-                        && crate::windows_drive_prefix(path.as_os_str().as_encoded_bytes().as_bstr()).is_none() =>
-                    {
+                    _ if crate::windows_drive_prefix(path.as_os_str().as_encoded_bytes().as_bstr()).is_none() => {
                         Cow::Owned(cwd.join(path))
                     }
                     // The component walker recognizes virtual drives that Rust's path APIs do not.
@@ -188,12 +201,18 @@ pub(crate) mod function {
             }
         }
 
+        let Options {
+            max_symlinks,
+            allow_missing_parents,
+            mut visit_symlink,
+            ..
+        } = options;
         if path.as_os_str().is_empty() {
             bail!(validation("Empty is not a valid path"));
         }
         #[cfg(windows)]
         if visit_symlink.is_none()
-            && max_symlinks == MAX_SYMLINKS
+            && max_symlinks == super::MAX_SYMLINKS
             && let Some(resolved) = try_windows_realpath(path, cwd)
         {
             return Ok(resolved);

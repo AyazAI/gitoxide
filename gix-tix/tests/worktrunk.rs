@@ -30,7 +30,7 @@ fn tix(path: &Path) -> Command {
 #[test]
 fn match_uses_switch_naming_and_hands_off_the_renamed_checkout() -> TestResult {
     let temp = fixture()?;
-    let root = gix::path::realpath(temp.path())?;
+    let root = gix::path::realpath(temp.path(), temp.path())?;
     let custom = root.join("custom");
     fs::write(custom.join("local"), "pending")?;
     git(&custom, "add local")?;

@@ -968,9 +968,9 @@ pub(crate) fn match_branch(repository: gix::Repository, new_branch: Option<&OsSt
         .ok_or_raise(|| message("matching a worktree requires a checked-out local branch"))?;
     let rename = new_branch.map(local_branch).transpose()?.filter(|name| name != &branch);
     let target = rename.as_ref().unwrap_or(&branch);
-    let source = gix::path::realpath(worktree.base())?;
+    let source = gix::path::realpath(worktree.base(), repository.current_dir())?;
     let destination = absolute(&default_path(&repository, target.shorten())?).or_error()?;
-    let common = gix::path::realpath(repository.common_dir())?;
+    let common = gix::path::realpath(repository.common_dir(), repository.current_dir())?;
     drop(repository);
 
     let moving = source != destination;
@@ -1538,6 +1538,7 @@ mod tests {
                 .workdir()
                 .expect("fixture has a worktree")
                 .with_file_name("repo.topic"),
+            repository.current_dir(),
         )?;
         assert_eq!(
             topic, expected_topic,
@@ -1619,7 +1620,7 @@ mod tests {
             assert_ne!(selected, requested, "the lexical symlink path is not handed off");
             assert_eq!(
                 selected,
-                gix::path::realpath(actual_parent.join("worktree"))?,
+                gix::path::realpath(actual_parent.join("worktree"), repository.current_dir())?,
                 "the canonical path recorded by Git is handed off"
             );
         }
@@ -1641,7 +1642,8 @@ mod tests {
                 path,
                 gix::path::realpath(
                     temp.path()
-                        .join(format!("repo.{}{suffix}", head_commit_id.to_hex_with_len(7)))
+                        .join(format!("repo.{}{suffix}", head_commit_id.to_hex_with_len(7))),
+                    repository.current_dir(),
                 )?,
                 "each invocation creates a new worktree beside the main worktree"
             );
@@ -1667,7 +1669,7 @@ mod tests {
         let worktree = crate::test_repository::open(&path)?;
         assert_eq!(
             path,
-            gix::path::realpath(&destination)?,
+            gix::path::realpath(&destination, repository.current_dir())?,
             "the path override is canonicalized"
         );
         assert!(worktree.head()?.is_detached(), "an explicit commit also detaches HEAD");
@@ -2010,7 +2012,10 @@ mod tests {
         let main_id = worktree.find_reference("refs/heads/main")?.id().detach();
         assert_eq!(
             switch_new("main")?,
-            gix::path::realpath(repository.workdir().expect("fixture has a main worktree"))?,
+            gix::path::realpath(
+                repository.workdir().expect("fixture has a main worktree"),
+                repository.current_dir()
+            )?,
             "new-branch mode switches to an existing branch"
         );
         assert_eq!(

@@ -32,13 +32,13 @@ pub fn stream(
     let start = std::time::Instant::now();
     let (mut stream, index) = repo.worktree_stream(tree)?;
     if !add_paths.is_empty() {
-        let root = gix::path::realpath(repo.workdir().ok_or_raise(|| {
-            gix::error::unsupported("Adding files requires a worktree directory that contains them")
-        })?)?;
+        let workdir = repo
+            .workdir()
+            .ok_or_raise(|| gix::error::unsupported("Adding files requires a worktree directory that contains them"))?;
+        let root = gix::path::realpath(workdir, repo.current_dir())?;
         for path in add_paths {
-            stream
-                .add_entry_from_path(&root, &gix::path::realpath(&path)?)
-                .or_error()?;
+            let path = gix::path::realpath(path, repo.current_dir())?;
+            stream.add_entry_from_path(&root, &path).or_error()?;
         }
     }
     for (path, content) in files {
